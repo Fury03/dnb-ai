@@ -168,10 +168,38 @@ class TestEnvInt:
         assert env_int("SOME_KNOB", 7) == 7
 
 
+class FakeWatchError(Exception):
+    pass
+
+
 class FakeRedisPipeline:
+    """Supports the WATCH/MULTI/EXEC optimistic-locking dance the store uses."""
+
     def __init__(self, client):
         self._client = client
         self._ops = []
+        self._watched = None
+        self._watched_version = None
+        self._buffering = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._client._unwatch()
+        return False
+
+    def watch(self, key):
+        self._watched = key
+        self._watched_version = self._client.versions.get(key, 0)
+        self._buffering = False  # immediate mode while watching
+
+    def hgetall(self, key):
+        # Immediate execution while watching (before multi()).
+        return dict(self._client.hashes.get(key, {}))
+
+    def multi(self):
+        self._buffering = True
 
     def hset(self, key, mapping):
         self._ops.append(("hset", key, mapping))
@@ -190,9 +218,14 @@ class FakeRedisPipeline:
         return self
 
     def execute(self):
+        # Optimistic-lock check: abort if the watched key changed since watch().
+        if self._watched is not None:
+            if self._client.versions.get(self._watched, 0) != self._watched_version:
+                raise FakeWatchError("watched key changed")
         for op in self._ops:
             if op[0] == "hset":
                 self._client.hashes[op[1]] = dict(op[2])
+                self._client._bump(op[1])
             elif op[0] == "zadd":
                 self._client.zsets.setdefault(op[1], {}).update(op[2])
             elif op[0] == "zrem":
@@ -201,14 +234,33 @@ class FakeRedisPipeline:
 
 
 class FakeRedis:
-    """Just enough Redis for RedisFeedbackStore's index bookkeeping."""
+    """Just enough Redis for RedisFeedbackStore's index bookkeeping + WATCH."""
 
     def __init__(self):
         self.hashes = {}
         self.zsets = {}
+        self.versions = {}
+        # Called with the pipeline mid-transaction to simulate a concurrent write.
+        self.on_watch_conflict = None
+
+    def _bump(self, key):
+        self.versions[key] = self.versions.get(key, 0) + 1
+
+    def _unwatch(self):
+        pass
 
     def pipeline(self):
-        return FakeRedisPipeline(self)
+        pipe = FakeRedisPipeline(self)
+        if self.on_watch_conflict is not None:
+            hook, self.on_watch_conflict = self.on_watch_conflict, None
+            original_multi = pipe.multi
+
+            def multi_then_conflict():
+                original_multi()
+                hook()
+
+            pipe.multi = multi_then_conflict
+        return pipe
 
     def hgetall(self, key):
         return dict(self.hashes.get(key, {}))
@@ -223,6 +275,11 @@ class FakeRedis:
 
 class TestRedisIndexHygiene:
     """Re-rating and re-tagging must not leave dangling index memberships."""
+
+    @pytest.fixture(autouse=True)
+    def _watch_error(self, monkeypatch):
+        # Make the store's optimistic-lock retry recognize the fake's error.
+        monkeypatch.setattr(feedback, "_redis_watch_error", lambda: FakeWatchError)
 
     def _store(self):
         return RedisFeedbackStore(FakeRedis())
@@ -255,6 +312,28 @@ class TestRedisIndexHygiene:
         assert stats["total"] == 1
         assert stats["down"] == 0
         assert stats["up"] == 1
+
+    def test_concurrent_modification_triggers_a_retry(self):
+        """A write landing between WATCH and EXEC must abort and retry, not corrupt."""
+        store = self._store()
+        store.upsert(make_record(rating="down"))
+        key = store._record_key("chat-1", "msg-1")
+
+        # Simulate another *complete* re-rating landing between WATCH and EXEC:
+        # it moves the index too, exactly as a real concurrent upsert would.
+        def concurrent_rerating():
+            store._r.hashes[key]["rating"] = "up"
+            store._r.zsets.get("feedback:index:rating:down", {}).pop(key, None)
+            store._r.zsets.setdefault("feedback:index:rating:up", {})[key] = 1.0
+            store._r._bump(key)
+
+        store._r.on_watch_conflict = concurrent_rerating
+        # This attempt must abort on the stale WATCH and retry against fresh state.
+        store.upsert(make_record(rating="up"))
+
+        # Consistent after the retry: one live membership, no dangling down.
+        assert store._r.zcard("feedback:index:rating:up") == 1
+        assert store._r.zcard("feedback:index:rating:down") == 0
 
     def test_window_expiry_frees_slots(self):
         limiter = RateLimiter(max_calls=1, window_seconds=0.05)

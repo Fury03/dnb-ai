@@ -67,10 +67,15 @@ def env_int(name: str, default: int, minimum: int = 1) -> int:
     try:
         value = int(raw)
     except ValueError:
-        logger.warning("%s=%r is not an integer; using %s", name, raw, default)
+        logger.warning(
+            "%s=%r is not an integer; using %s", name, raw, default
+        )
         return default
     if value < minimum:
-        logger.warning("%s=%s is below the minimum %s; using %s", name, value, minimum, default)
+        logger.warning(
+            "%s=%s is below the minimum %s; using %s",
+            name, value, minimum, default,
+        )
         return default
     return value
 
@@ -126,7 +131,10 @@ class RateLimiter:
         whose most-recent hit is older than the window can hold nothing live,
         so it is safe to drop entirely.
         """
-        stale = [ip for ip, bucket in self._buckets.items() if not bucket or bucket[-1] < cutoff]
+        stale = [
+            ip for ip, bucket in self._buckets.items()
+            if not bucket or bucket[-1] < cutoff
+        ]
         for ip in stale:
             del self._buckets[ip]
 
@@ -408,6 +416,24 @@ class SQLiteFeedbackStore(FeedbackStore):
 # -- Redis store ------------------------------------------------------------
 
 
+def _redis_watch_error() -> type:
+    """The redis WatchError class, or a sentinel that never matches.
+
+    A RedisFeedbackStore only exists when redis imported successfully, so the
+    real class is normally available; the fallback keeps the retry loop safe
+    even if the import surface changes.
+    """
+    try:
+        from redis.exceptions import WatchError  # type: ignore
+
+        return WatchError
+    except Exception:  # noqa: BLE001 - degrade to a non-matching sentinel
+        class _NeverRaised(Exception):
+            pass
+
+        return _NeverRaised
+
+
 class RedisFeedbackStore(FeedbackStore):
     """Redis-backed store.
 
@@ -428,33 +454,54 @@ class RedisFeedbackStore(FeedbackStore):
 
     def upsert(self, record: FeedbackRecord) -> None:
         key = self._record_key(record.chat_id, record.message_id)
-        ts = time.time()
-
-        # Idempotent overwrite must also fix the indexes: a re-rating (down->up)
-        # or a changed category set would otherwise leave the key in the old
-        # rating/category sorted sets forever, so list_records and stats would
-        # double-count it. Remove the previous memberships before re-adding.
-        previous = self.get(record.chat_id, record.message_id)
 
         data = record.to_dict()
         data["categories"] = json.dumps(data["categories"])
         data["generation_config"] = (
             json.dumps(data["generation_config"]) if data["generation_config"] else ""
         )
-        pipe = self._r.pipeline()
+        mapping = {k: (v if v is not None else "") for k, v in data.items()}
+
+        # Idempotent overwrite must also fix the indexes: a re-rating (down->up)
+        # or a changed category set would otherwise leave the key in the old
+        # sorted sets forever, so list_records and stats double-count it. The
+        # read of the previous record, the cleanup of its memberships, and the
+        # new write must be one atomic unit, or two concurrent re-ratings can
+        # both clean up against the same stale record. WATCH the record key and
+        # retry on a concurrent change (optimistic locking).
+        watch_error = _redis_watch_error()
+        attempts = 5
+        for _ in range(attempts):
+            with self._r.pipeline() as pipe:
+                try:
+                    pipe.watch(key)
+                    existing = pipe.hgetall(key)
+                    previous = FeedbackRecord.from_dict(existing) if existing else None
+                    pipe.multi()
+                    self._queue_upsert(pipe, key, mapping, record, previous)
+                    pipe.execute()
+                    return
+                except watch_error:
+                    continue
+        logger.warning(
+            "Feedback upsert for %s gave up after %d contended attempts", key, attempts
+        )
+
+    def _queue_upsert(self, pipe, key, mapping, record, previous) -> None:
+        ts = time.time()
         if previous is not None:
             pipe.zrem(f"{self._PREFIX}:index:rating:{previous.rating}", key)
             for cat in previous.categories:
                 pipe.zrem(f"{self._PREFIX}:index:cat:{cat}", key)
-            pipe.zrem(f"{self._PREFIX}:index:model:{previous.model_name or 'unknown'}", key)
-
-        pipe.hset(key, mapping={k: (v if v is not None else "") for k, v in data.items()})
+            pipe.zrem(
+                f"{self._PREFIX}:index:model:{previous.model_name or 'unknown'}", key
+            )
+        pipe.hset(key, mapping=mapping)
         pipe.expire(key, REDIS_TTL_SECONDS)
         pipe.zadd(f"{self._PREFIX}:index:rating:{record.rating}", {key: ts})
         for cat in record.categories:
             pipe.zadd(f"{self._PREFIX}:index:cat:{cat}", {key: ts})
         pipe.zadd(f"{self._PREFIX}:index:model:{record.model_name or 'unknown'}", {key: ts})
-        pipe.execute()
 
     def get(self, chat_id: str, message_id: str) -> Optional[FeedbackRecord]:
         data = self._r.hgetall(self._record_key(chat_id, message_id))
